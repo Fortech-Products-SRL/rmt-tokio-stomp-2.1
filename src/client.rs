@@ -2,7 +2,7 @@ use bytes::{Buf, BufMut, BytesMut};
 use futures::prelude::*;
 use futures::sink::SinkExt;
 use socket2::{SockRef, TcpKeepalive};
-use std::net::ToSocketAddrs;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -44,6 +44,22 @@ fn apply_tcp_keepalive(tcp: &TcpStream) -> Result<()> {
     Ok(())
 }
 
+/// Resolve `address` (`host:port`) to its first socket address.
+///
+/// Uses tokio's resolver, which runs the lookup on the blocking thread pool:
+/// a slow DNS server then only delays this future, which a caller's
+/// `tokio::time::timeout` can cancel. The std `ToSocketAddrs` lookup used
+/// before blocked the calling runtime thread, so on a single-threaded runtime
+/// (riskkey-mq's heartbeat thread) one slow lookup stopped everything else on
+/// it and no timeout could interrupt it.
+async fn resolve(address: &str) -> Result<SocketAddr> {
+    tokio::net::lookup_host(address)
+        .await
+        .map_err(|e| anyhow!("DNS resolution failed for '{}': {}", address, e))?
+        .next()
+        .ok_or_else(|| anyhow!("address '{}' resolved to no socket addresses", address))
+}
+
 /// Connect to a STOMP server via TCP, including the connection handshake.
 /// If successful, returns the framed transport.
 ///
@@ -68,11 +84,7 @@ pub async fn connect(
     login: Option<String>,
     passcode: Option<String>,
 ) -> Result<ClientTransport> {
-    let addr = address
-        .to_socket_addrs()
-        .map_err(|e| anyhow!("DNS resolution failed for '{}': {}", address, e))?
-        .next()
-        .ok_or_else(|| anyhow!("address '{}' resolved to no socket addresses", address))?;
+    let addr = resolve(address).await?;
     let tcp = TcpStream::connect(&addr).await?;
     apply_tcp_keepalive(&tcp)?;
     let mut transport = ClientCodec.framed(tcp);
@@ -86,11 +98,7 @@ pub async fn connect_tls(
     login: Option<String>,
     passcode: Option<String>,
 ) -> Result<ClientTlsTransport> {
-    let addr = address
-        .to_socket_addrs()
-        .map_err(|e| anyhow!("DNS resolution failed for '{}': {}", address, e))?
-        .next()
-        .ok_or_else(|| anyhow!("address '{}' resolved to no socket addresses", address))?;
+    let addr = resolve(address).await?;
     // Set up the TLS connector
     let native_tls_connector = NativeTlsConnector::builder()
         .danger_accept_invalid_certs(true)
@@ -273,5 +281,38 @@ impl Encoder<Message<ToServer>> for ClientCodec {
         }
         item.to_frame().serialize(dst);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn resolve_returns_the_address_of_a_host_and_port() {
+        let addr = resolve("localhost:61613").await.unwrap();
+        assert_eq!(addr.port(), 61613);
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_an_address_without_a_port() {
+        let err = resolve("localhost").await.unwrap_err();
+        assert!(err.to_string().contains("DNS resolution failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_closed_port_fails_promptly() {
+        // bind then drop: the port is free and nothing listens on it
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let started = Instant::now();
+        let result = connect(&format!("127.0.0.1:{port}"), None, None).await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
